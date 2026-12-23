@@ -2010,7 +2010,7 @@ fn ownerless_byte_budget() -> usize {
         let mut memory: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         memory.dwLength = std::mem::size_of_val(&memory) as u32;
         let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut memory) } != 0;
-        if ok && memory.ullTotalPhys > 0 && memory.ullTotalPhys <= 16 << 30 { 32 << 20 } else { 128 << 20 }
+        if ok && memory.ullTotalPhys > 0 && memory.ullTotalPhys <= 16 << 30 { 16 << 20 } else { 64 << 20 }
     })
 }
 
