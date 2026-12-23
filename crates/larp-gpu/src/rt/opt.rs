@@ -197,6 +197,30 @@ impl Memo {
         Some(slot.answer)
     }
 
+    /// Removes one CLOCK victim, keeping every surviving index in step
+    /// with the compacted slot vector.
+    fn evict_one(&mut self) {
+        let len = self.slots.len();
+        loop {
+            let i = self.hand;
+            if self.slots[i].asked {
+                self.slots[i].asked = false;
+                self.hand = (i + 1) % len;
+                continue;
+            }
+            let old = self.slots.swap_remove(i);
+            self.index.remove(&old.key);
+            self.key_bytes = self.key_bytes.saturating_sub(old.key.len().saturating_mul(std::mem::size_of::<u64>()));
+            if i < self.slots.len() {
+                self.index.insert(self.slots[i].key.clone(), i);
+                self.hand = i;
+            } else {
+                self.hand = 0;
+            }
+            return;
+        }
+    }
+
     fn put(&mut self, key: &[u64], answer: [u64; 3]) -> bool {
         if let Some(&i) = self.index.get(key) {
             self.slots[i].answer = answer;
@@ -207,26 +231,17 @@ impl Memo {
         if key_bytes > self.byte_budget {
             return false;
         }
+        let mut evicted = false;
         while !self.slots.is_empty()
             && (self.slots.len() >= self.most || self.key_bytes.saturating_add(key_bytes) > self.byte_budget)
         {
-            while self.slots[self.hand].asked {
-                self.slots[self.hand].asked = false;
-                self.hand = (self.hand + 1) % self.slots.len();
-            }
-            let i = self.hand;
-            self.hand = (i + 1) % self.slots.len();
-            let old = std::mem::replace(&mut self.slots[i], Slot { key: key.clone(), answer, asked: false });
-            self.key_bytes = self.key_bytes.saturating_sub(old.key.len().saturating_mul(std::mem::size_of::<u64>()));
-            self.index.remove(&old.key);
-            self.index.insert(key, i);
-            self.key_bytes = self.key_bytes.saturating_add(key_bytes);
-            return true;
+            self.evict_one();
+            evicted = true;
         }
         self.index.insert(key.clone(), self.slots.len());
         self.slots.push(Slot { key, answer, asked: false });
         self.key_bytes = self.key_bytes.saturating_add(key_bytes);
-        false
+        evicted
     }
 }
 
@@ -581,7 +596,7 @@ mod tests {
         assert!(!m.put(&[2], [2; 3]));
         assert!(m.put(&[3, 3], [3; 3]));
         assert_eq!(m.get(&[1]), None);
-        assert_eq!(m.get(&[2]), Some([2; 3]));
+        assert_eq!(m.get(&[2]), None);
         assert_eq!(m.key_bytes, 16);
         assert!(!m.put(&[4, 4, 4], [4; 3]), "a key larger than the entire budget is not cached");
         assert_eq!(m.key_bytes, 16);
