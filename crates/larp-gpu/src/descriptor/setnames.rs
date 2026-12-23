@@ -64,11 +64,29 @@ fn init_on() -> bool {
 /// a shape while the ring is on, `super::Views::shape`).
 pub(super) const FRAMED_SHAPE: u32 = (super::SHAPES - 1) as u32;
 const RING_BITS: u32 = 20;
-/// Views the ring can hold (about 147 MB at most); it uses [`LIMIT`] of
-/// them, from 262,144 (about 37 MB), doubled when no slot near the cursor is
-/// idle long enough.
+/// Absolute slot address space. Pages are OnceLock-published and never freed;
+/// [`LIMIT`] only controls the prefix eligible for allocation.
 const RING: usize = 1 << RING_BITS;
-static LIMIT: AtomicUsize = AtomicUsize::new(1 << 18);
+/// Start small; grow only after the cursor finds no idle slot. On machines
+/// with at most 16 GiB RAM, never expose more than 256K slots.
+const INITIAL_LIMIT: usize = 1 << 15;
+static LIMIT: AtomicUsize = AtomicUsize::new(INITIAL_LIMIT);
+
+fn max_limit() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+        if !ok || memory.ullTotalPhys == 0 { return 1 << 18; }
+        match memory.ullTotalPhys {
+            ram if ram <= 16 << 30 => 1 << 18,
+            ram if ram <= 32 << 30 => 1 << 19,
+            _ => RING,
+        }
+    })
+}
 const EPOCH_BITS: u32 = super::PLACED_ADDRESS_BITS - RING_BITS;
 /// Frames a slot's view must be unused before the slot is taken again.
 const AGE: u64 = 300;
@@ -141,10 +159,10 @@ pub(super) fn name(view: &View) -> Option<u64> {
         // (No idle slot in 64 looks: the ring grows, while it can.)
         if tries > 0 && tries % 64 == 0 {
             let limit = LIMIT.load(Relaxed);
-            if limit >= RING {
-                break;
-            }
-            let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
+            let ceiling = max_limit();
+            if limit >= ceiling { break; }
+            let next = limit.saturating_mul(2).min(ceiling);
+            let _ = LIMIT.compare_exchange(limit, next, Relaxed, Relaxed);
         }
         let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
         let s = &page(idx / PAGE)[idx % PAGE];

@@ -157,13 +157,37 @@ struct Memo {
     slots: Vec<Slot>,
     hand: usize,
     most: usize,
+    /// Exact slice payload bytes held by cached Arc<[u64]> keys.
+    key_bytes: usize,
+    byte_budget: usize,
 }
 
 const MEMO_MOST: usize = 1 << 17;
 
+fn memo_byte_budget() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+    let ram = (ok && memory.ullTotalPhys > 0).then_some(memory.ullTotalPhys);
+    match ram {
+        Some(bytes) if bytes <= 16 << 30 => 16 << 20,
+        Some(bytes) if bytes <= 32 << 30 => 32 << 20,
+        Some(_) => 64 << 20,
+        None => 16 << 20,
+    }
+}
+
 impl Memo {
-    fn new(most: usize) -> Memo {
-        Memo { index: HashMap::default(), slots: Vec::new(), hand: 0, most: most.max(1) }
+    fn new(most: usize, byte_budget: usize) -> Memo {
+        Memo {
+            index: HashMap::default(),
+            slots: Vec::new(),
+            hand: 0,
+            most: most.max(1),
+            key_bytes: 0,
+            byte_budget: byte_budget.max(std::mem::size_of::<u64>()),
+        }
     }
 
     fn get(&mut self, key: &[u64]) -> Option<[u64; 3]> {
@@ -179,21 +203,30 @@ impl Memo {
             return false;
         }
         let key: Arc<[u64]> = Arc::from(key);
-        if self.slots.len() < self.most {
-            self.index.insert(key.clone(), self.slots.len());
-            self.slots.push(Slot { key, answer, asked: false });
+        let key_bytes = key.len().saturating_mul(std::mem::size_of::<u64>());
+        if key_bytes > self.byte_budget {
             return false;
         }
-        while self.slots[self.hand].asked {
-            self.slots[self.hand].asked = false;
-            self.hand = (self.hand + 1) % self.slots.len();
+        while !self.slots.is_empty()
+            && (self.slots.len() >= self.most || self.key_bytes.saturating_add(key_bytes) > self.byte_budget)
+        {
+            while self.slots[self.hand].asked {
+                self.slots[self.hand].asked = false;
+                self.hand = (self.hand + 1) % self.slots.len();
+            }
+            let i = self.hand;
+            self.hand = (i + 1) % self.slots.len();
+            let old = std::mem::replace(&mut self.slots[i], Slot { key: key.clone(), answer, asked: false });
+            self.key_bytes = self.key_bytes.saturating_sub(old.key.len().saturating_mul(std::mem::size_of::<u64>()));
+            self.index.remove(&old.key);
+            self.index.insert(key, i);
+            self.key_bytes = self.key_bytes.saturating_add(key_bytes);
+            return true;
         }
-        let i = self.hand;
-        self.hand = (i + 1) % self.slots.len();
-        let old = std::mem::replace(&mut self.slots[i], Slot { key: key.clone(), answer, asked: false });
-        self.index.remove(&old.key);
-        self.index.insert(key, i);
-        true
+        self.index.insert(key.clone(), self.slots.len());
+        self.slots.push(Slot { key, answer, asked: false });
+        self.key_bytes = self.key_bytes.saturating_add(key_bytes);
+        false
     }
 }
 
@@ -269,7 +302,7 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
     let evicted = KEY.with(|k| {
         MEMO.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| Memo::new(MEMO_MOST))
+            .get_or_insert_with(|| Memo::new(MEMO_MOST, memo_byte_budget()))
             .put(&k.borrow(), info_words(info))
     });
     if evicted && MEMO_COUNTS[2].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -516,7 +549,7 @@ mod tests {
 
     #[test]
     fn prebuild_memo_evicts_unasked_shapes_first_and_keeps_its_index_whole() {
-        let mut m = Memo::new(3);
+        let mut m = Memo::new(3, usize::MAX);
         assert!(!m.put(&[1], [10, 11, 12]));
         assert!(!m.put(&[2], [20, 21, 22]));
         assert!(!m.put(&[3], [30, 31, 32]));
@@ -538,6 +571,21 @@ mod tests {
             }
         }
         assert_eq!(MEMO_MOST, 131_072);
+        assert_eq!(m.key_bytes, m.slots.iter().map(|s| s.key.len() * std::mem::size_of::<u64>()).sum::<usize>());
+    }
+
+    #[test]
+    fn prebuild_memo_obeys_key_byte_budget() {
+        let mut m = Memo::new(10, 16);
+        assert!(!m.put(&[1], [1; 3]));
+        assert!(!m.put(&[2], [2; 3]));
+        assert!(m.put(&[3, 3], [3; 3]));
+        assert_eq!(m.get(&[1]), None);
+        assert_eq!(m.get(&[2]), Some([2; 3]));
+        assert_eq!(m.key_bytes, 16);
+        assert!(!m.put(&[4, 4, 4], [4; 3]), "a key larger than the entire budget is not cached");
+        assert_eq!(m.key_bytes, 16);
+        assert_eq!(m.slots.len(), 1);
     }
 
     #[test]

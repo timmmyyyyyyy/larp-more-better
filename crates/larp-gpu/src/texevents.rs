@@ -400,15 +400,40 @@ fn unaligned_blocks() -> bool {
 
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
-/// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+/// the description. Entries are FIFO-evicted: users retain their own `Arc`,
+/// so removing a cache entry never invalidates a live shape.
+type ShapeKey = ([u32; 14], u32, bool);
+const SHAPES_MOST: usize = 4096;
+
+struct ShapeCache {
+    entries: BTreeMap<ShapeKey, Option<Arc<Shape>>>,
+    oldest: VecDeque<ShapeKey>,
+}
+
+static SHAPES: Mutex<ShapeCache> = Mutex::new(ShapeCache {
+    entries: BTreeMap::new(),
+    oldest: VecDeque::new(),
+});
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let key = (*key, first, handle);
+    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&key) {
         return s.clone();
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
+    let made = make_shape(&key.0, key.1, key.2).map(Arc::new);
+    let mut cache = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have built and installed this key while the shape
+    // was made outside the lock.
+    if let Some(s) = cache.entries.get(&key) {
+        return s.clone();
+    }
+    cache.entries.insert(key, made.clone());
+    cache.oldest.push_back(key);
+    while cache.entries.len() > SHAPES_MOST {
+        if let Some(old) = cache.oldest.pop_front() {
+            cache.entries.remove(&old);
+        }
+    }
     made
 }
 

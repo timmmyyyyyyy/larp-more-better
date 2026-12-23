@@ -1501,6 +1501,15 @@ impl View {
     pub(crate) fn placed(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> Self {
         Self::Placed(unordered, tls_arc(&TLS_VIEW_14, resource), tls_arc(&TLS_VIEW_16, desc))
     }
+
+    /// Payload bytes retained by an ownerless view's Arc-backed arrays.
+    /// These are the exact array payload sizes, excluding allocator metadata.
+    fn ownerless_bytes(&self) -> usize {
+        match self {
+            Self::Placed(..) => std::mem::size_of::<[u32; 14]>() + std::mem::size_of::<[u32; 16]>(),
+            _ => 0,
+        }
+    }
 }
 
 impl View {
@@ -1562,6 +1571,8 @@ struct Views {
     /// One bit an entry: an entry of [`Views::ownerless`] asked for again
     /// since it was queued or last passed over ([`Views::entry_kept`]).
     asked_again: Vec<u64>,
+    /// Arc-backed array payload bytes retained by live ownerless entries.
+    ownerless_bytes: usize,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -1575,6 +1586,7 @@ static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLoc
         free: Vec::new(),
         ownerless: std::collections::VecDeque::new(),
         asked_again: Vec::new(),
+        ownerless_bytes: 0,
         shapes: 0,
     })
 });
@@ -1966,7 +1978,8 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 }
 
 /// How many table entries of views without a resource are kept
-/// ([`Views::ownerless`]). Once the shapes of placed views are full (the
+/// ([`Views::ownerless`]): 1,048,576 by default, or 262,144 on systems with
+/// at most 16 GiB RAM. Once the shapes of placed views are full (the
 /// title makes far more of them than it has kinds of textures when their
 /// padding is left as the stack held it: 4,194,304 after half an hour),
 /// every placed view it writes becomes such an entry, some 15,000 a second.
@@ -1974,14 +1987,30 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// doubled, which is the slowdown and the stuttering sound after long play.
 /// A descriptor names the view it was written with for a frame or a few, so
 /// the oldest of a million are long out of use. `LARP_OWNERLESS_VIEWS=<n>`
-/// keeps `n` (0: all, as before).
+/// keeps `n` (0: unlimited, including the byte budget).
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2 << 20)
+        if let Some(value) = std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            return value;
+        }
+        let mut memory: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = std::mem::size_of_val(&memory) as u32;
+        let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut memory) } != 0;
+        if ok && memory.ullTotalPhys > 0 && memory.ullTotalPhys <= 16 << 30 { 1 << 18 } else { 1 << 20 }
+    })
+}
+
+/// Payload budget for ownerless Arc-backed view arrays. An explicit zero cap
+/// preserves the historical unlimited mode, including this byte budget.
+fn ownerless_byte_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        if ownerless_cap() == 0 { return usize::MAX; }
+        let mut memory: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = std::mem::size_of_val(&memory) as u32;
+        let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut memory) } != 0;
+        if ok && memory.ullTotalPhys > 0 && memory.ullTotalPhys <= 16 << 30 { 32 << 20 } else { 128 << 20 }
     })
 }
 
@@ -2023,6 +2052,7 @@ impl Views {
     /// Each entry is passed over at most once for each time it is asked for again.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let retained_bytes = if ownerless { view.ownerless_bytes() } else { 0 };
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
         if !ownerless {
@@ -2040,7 +2070,10 @@ impl Views {
         self.asked_again[i / 64] &= !bit;
         // Room is made before the new entry is queued, so it is never the
         // one passed over to.
-        while cap != 0 && self.ownerless.len() >= cap {
+        let byte_budget = ownerless_byte_budget();
+        while (cap != 0 && self.ownerless.len() >= cap)
+            || self.ownerless_bytes.saturating_add(retained_bytes) > byte_budget
+        {
             let (oi, generation) = self.ownerless.pop_front().expect("as long as cap");
             let (word, obit) = (oi as usize / 64, 1u64 << (oi % 64));
             let current = self.list.get(oi as usize).is_some_and(|&(_, g)| g == generation);
@@ -2052,6 +2085,7 @@ impl Views {
             }
         }
         self.ownerless.push_back((words[0], words[1]));
+        self.ownerless_bytes = self.ownerless_bytes.saturating_add(retained_bytes);
         words
     }
 
@@ -2069,6 +2103,7 @@ impl Views {
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
+        self.ownerless_bytes = self.ownerless_bytes.saturating_sub(view.ownerless_bytes());
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);

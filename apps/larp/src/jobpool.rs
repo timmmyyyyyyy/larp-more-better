@@ -13,8 +13,9 @@
 //!   the count the title's pool-size lookup gives the pool and whether its
 //!   config has an entry; every 5 s, the contexts in use and the peak seen
 //!   since the last line (sampled every 2 ms, so a lower bound).
-//! - `LARP_JOBPOOL_SCALE=<n>` (2 to 64; unset: [`DEFAULT_SCALE`], 4; `1`,
-//!   `0`, `off` or empty: as the title has it): the pool is made with n
+//! - `LARP_JOBPOOL_SCALE=<n>` (2 to 64; unset: 2 on <=16 GiB RAM, 3 on
+//!   16-32 GiB, 4 above 32 GiB; `1`, `0`, `off` or empty: as the title has
+//!   it): the pool is made with n
 //!   times the count the lookup gives, at most [`MAX_COUNT`]. Each context
 //!   is 38.5 KB (0x9660 bytes), made once at boot and kept. The default of
 //!   4 is what our play setup ran with after a run whose pool ran out.
@@ -35,8 +36,25 @@ const ELEMENT_BYTES: u64 = 0x9660;
 const MAX_COUNT: u32 = 4096;
 /// The largest scale taken.
 const MAX_SCALE: u32 = 64;
-/// The scale when `LARP_JOBPOOL_SCALE` is unset.
-const DEFAULT_SCALE: u32 = 4;
+/// Conservative default when physical RAM cannot be detected.
+const UNKNOWN_RAM_SCALE: u32 = 3;
+
+fn default_scale_for_ram(ram: Option<u64>) -> u32 {
+    match ram {
+        Some(bytes) if bytes <= 16 << 30 => 2,
+        Some(bytes) if bytes <= 32 << 30 => 3,
+        Some(_) => 4,
+        None => UNKNOWN_RAM_SCALE,
+    }
+}
+
+fn total_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+    (ok && memory.ullTotalPhys > 0).then_some(memory.ullTotalPhys)
+}
 /// How often the in-use count is read, and how often a line is written.
 const SAMPLE_EVERY: Duration = Duration::from_millis(2);
 const LINE_EVERY: Duration = Duration::from_secs(5);
@@ -52,13 +70,13 @@ fn log_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
-/// The scale `LARP_JOBPOOL_SCALE` asks for: [`DEFAULT_SCALE`] when unset,
+/// The scale `LARP_JOBPOOL_SCALE` asks for: [`default_scale_for_ram`] when unset,
 /// `Ok(None)` (the title's count) for empty, `0`, `1`, `off`, `false` or
 /// `no`, `Ok(Some(n))` for 2 to [`MAX_SCALE`] (more is taken as
 /// [`MAX_SCALE`]), `Err` for anything else (then unchanged).
 fn parse_scale(value: Option<&str>) -> Result<Option<u32>, String> {
     let Some(v) = value.map(str::trim) else {
-        return Ok(Some(DEFAULT_SCALE));
+        return Ok(Some(default_scale_for_ram(total_ram())));
     };
     if matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "false" | "no") {
         return Ok(None);
@@ -293,9 +311,12 @@ mod tests {
 
     #[test]
     fn scale_parses() {
-        // Unset: the default scale, 4.
-        assert_eq!(parse_scale(None), Ok(Some(DEFAULT_SCALE)));
-        assert_eq!(DEFAULT_SCALE, 4);
+        // Unset: a scale selected from physical RAM; explicit values win.
+        assert_eq!(default_scale_for_ram(Some(16 << 30)), 2);
+        assert_eq!(default_scale_for_ram(Some(24 << 30)), 3);
+        assert_eq!(default_scale_for_ram(Some(64 << 30)), 4);
+        assert_eq!(default_scale_for_ram(None), UNKNOWN_RAM_SCALE);
+        assert_eq!(parse_scale(Some("4")), Ok(Some(4)));
         // 0, 1 and the off words: the title's own count.
         assert_eq!(parse_scale(Some("")), Ok(None));
         assert_eq!(parse_scale(Some("0")), Ok(None));
